@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="apple-mobile-web-app-title" content="板書講義機 v2" />
-  <title>BoardSnap v2 — 零 AI 邊緣偵測板書與講義生成器</title>
+  <meta name="apple-mobile-web-app-title" content="板書講義機 v2.1" />
+  <title>BoardSnap v2.1 — 零 AI 邊緣偵測板書與講義生成器</title>
   <style>
     :root {
       --bg: #f4f6f9;
@@ -574,6 +574,61 @@
       background: #fff;
     }
 
+
+    /* Card Version History (for incremental overwrite recovery) */
+    .card-history-panel {
+      display: none;
+      border-top: 1px solid var(--border);
+      background: #f8fafc;
+      padding: 10px 12px;
+    }
+    .card-history-panel.open { display: block; }
+    .history-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    .history-grid {
+      display: flex;
+      gap: 10px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }
+    .history-item {
+      flex: 0 0 156px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .history-item img {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      border-radius: 5px;
+      background: #0f172a;
+      cursor: zoom-in;
+    }
+    .history-meta {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.3;
+    }
+    .history-btns {
+      display: flex;
+      gap: 4px;
+    }
+    .history-btns .btn {
+      flex: 1;
+      justify-content: center;
+      padding: 3px 4px;
+      font-size: 11px;
+    }
+
     /* Lightbox */
     .lightbox {
       position: fixed;
@@ -595,7 +650,7 @@
     /* --- PRINT / GOODNOTES PDF LAYOUTS --- */
     @media print {
       body { background: #fff; color: #000; padding: 0; margin: 0; }
-      header, .left-panel, .notes-toolbar, .card-actions, .lightbox, .empty-state, .toast { display: none !important; }
+      header, .left-panel, .notes-toolbar, .card-actions, .card-history-panel, .lightbox, .empty-state, .toast { display: none !important; }
       main { display: block; max-width: 100%; margin: 0; padding: 0; }
       .panel { border: none; box-shadow: none; padding: 0; }
 
@@ -703,7 +758,7 @@
 
 <header>
   <div class="brand">
-    <h1>BoardSnap v2</h1>
+    <h1>BoardSnap v2.1</h1>
     <span class="badge">邊緣網格偵測 · 零 AI</span>
   </div>
   <div class="header-actions">
@@ -795,8 +850,8 @@
       <summary>演算法與畫質微調（480×270 Sobel + 12×8 網格）</summary>
       <div class="settings-grid">
         <div class="toggle-row">
-          <span><strong>原地增量更新</strong>（同面黑板補寫直接覆蓋成最完整版）</span>
-          <input type="checkbox" id="incrementalMode" checked />
+          <span><strong>原地增量更新</strong>（預設關閉；開啟時舊圖仍會保留在「歷程」）</span>
+          <input type="checkbox" id="incrementalMode" />
         </div>
 
         <div class="toggle-row">
@@ -921,8 +976,8 @@
 
     <div id="emptyState" class="empty-state">
       <strong>目前還沒有板書截圖</strong>
-      v2 已升級為 <b>480×270 Sobel 邊緣偵測 + 12×8 局部網格</b>，可捕捉角落小字與細線圖表；<br/>
-      同一面黑板陸續補寫時會自動「原地覆蓋更新」成最完整版，直到老師擦黑板或換投影片才開新張。
+      v2.1 預設為<b>「每次變化獨立存成新卡片」</b>，不會覆蓋掉先前的板書；<br/>
+      若手動開啟「原地增量更新」，被覆蓋的舊圖也會保留在該卡片的「歷程」裡供隨時還原或拆成新卡。
     </div>
 
     <div id="cardsContainer" class="cards-container"></div>
@@ -953,6 +1008,8 @@
   const LUMA_MOTION_FLOOR = 22;
   const SOBEL_EDGE_THRESH = 85;
   const MIN_ERASE_PIXELS = 180;
+  const MAX_HISTORY_PER_CARD = 8;
+  const SETTINGS_KEY = 'BoardSnapSettingsV21';
 
   // --- State ---
   let currentMode = 'camera';
@@ -972,6 +1029,7 @@
 
   let cards = []; // { id, timestamp, endTimestamp, updates, locked, reason, imgData, notes }
   let activeCardId = null;
+  const openHistoryIds = new Set();
 
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   let recognition = null;
@@ -1088,10 +1146,11 @@
       const db = await openDB();
       if (!db) return;
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put({
+      const req = tx.objectStore(STORE_NAME).put({
         title: courseTitle.value,
         cards
       }, 'latest');
+      req.onerror = () => showToast('本機暫存空間不足，請先匯出 PDF 或清理舊卡片');
     } catch (_) {}
   }
 
@@ -1116,6 +1175,54 @@
 
   loadSession();
   courseTitle.oninput = () => saveSession();
+
+  // --- Settings Persistence (localStorage) ---
+  const PERSIST_IDS = [
+    'incrementalMode', 'showGridOverlay', 'cellThresh', 'eraseThresh',
+    'motionThresh', 'scanInterval', 'imgFormat', 'enhanceFilter',
+    'enableCrop', 'cropTop', 'cropBottom', 'cropLeft', 'cropRight',
+    'printLayoutSelect', 'speechLang'
+  ];
+
+  function saveSettings() {
+    try {
+      const cfg = {};
+      PERSIST_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        cfg[id] = el.type === 'checkbox' ? el.checked : el.value;
+      });
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(cfg));
+    } catch (_) {}
+  }
+
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if (!raw) return;
+      const cfg = JSON.parse(raw);
+      PERSIST_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el || !(id in cfg)) return;
+        if (el.type === 'checkbox') el.checked = !!cfg[id];
+        else el.value = cfg[id];
+      });
+      cellThreshLabel.textContent = `${cellThreshInput.value}%`;
+      eraseThreshLabel.textContent = `${eraseThreshInput.value}%`;
+      motionThreshLabel.textContent = `${motionThreshInput.value}%`;
+      intervalLabel.textContent = `每 ${scanIntervalInput.value} 秒`;
+      updateCropOverlayUI();
+      applyPrintLayout();
+    } catch (_) {}
+  }
+
+  PERSIST_IDS.forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', saveSettings);
+    if (el.type === 'range') el.addEventListener('input', saveSettings);
+  });
+
 
   // --- Environment Check ---
   if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
@@ -1539,7 +1646,16 @@
 
     const latestCard = cards.length > 0 ? cards[cards.length - 1] : null;
     if (isIncremental && latestCard && !latestCard.locked && latestCard.imgData) {
-      // In-place update on the same blackboard card
+      // Preserve previous image in card history before replacing
+      if (!Array.isArray(latestCard.history)) latestCard.history = [];
+      latestCard.history.push({
+        timestamp: latestCard.endTimestamp || latestCard.timestamp,
+        reason: latestCard.reason || '舊版本',
+        imgData: latestCard.imgData
+      });
+      if (latestCard.history.length > MAX_HISTORY_PER_CARD) {
+        latestCard.history.shift();
+      }
       latestCard.imgData = imgData;
       latestCard.endTimestamp = ts;
       latestCard.updates = (latestCard.updates || 0) + 1;
@@ -1555,8 +1671,10 @@
         endTimestamp: '',
         updates: 0,
         locked: false,
+        manualLocked: false,
         reason: reasonLabel,
         imgData,
+        history: [],
         notes: ''
       });
       activeCardId = id;
@@ -1698,6 +1816,7 @@
       scanTimer = setInterval(scanTick, parseFloat(scanIntervalInput.value) * 1000);
     }
   };
+  incrementalMode.onchange = () => { saveSettings(); renderCards(); };
   showGridOverlay.onchange = () => {
     if (!showGridOverlay.checked) gridDebugCtx.clearRect(0, 0, DIFF_W, DIFF_H);
   };
@@ -1712,7 +1831,7 @@
         commitSnapshot({ isIncremental: false, reasonLabel: '語音觸發首張' });
       } else {
         const id = 'card_' + Date.now();
-        cards.push({ id, timestamp: getCurrentTimestamp(), endTimestamp: '', updates: 0, locked: false, reason: '純語音紀錄', imgData: '', notes: '' });
+        cards.push({ id, timestamp: getCurrentTimestamp(), endTimestamp: '', updates: 0, locked: false, manualLocked: false, reason: '純語音紀錄', imgData: '', history: [], notes: '' });
         activeCardId = id;
         renderCards();
       }
@@ -1802,12 +1921,42 @@
         ? `${card.timestamp} → ${card.endTimestamp}`
         : card.timestamp;
 
+      const histArr = Array.isArray(card.history) ? card.history : [];
+      const isHistOpen = openHistoryIds.has(card.id);
+      const showLockBadge = card.manualLocked || (incrementalMode.checked && card.locked);
+
       const updateBadge = card.updates > 0
         ? `<span class="card-tag updated">已覆蓋更新 ${card.updates} 次</span>`
         : '';
 
-      const lockBadge = card.locked
+      const lockBadge = showLockBadge
         ? `<span class="card-tag locked">🔒 已鎖定</span>`
+        : '';
+
+      const histBtn = histArr.length > 0
+        ? `<button class="btn btn-sm" data-toggle-hist="${card.id}">${isHistOpen ? '收起歷程' : `歷程 (${histArr.length})`}</button>`
+        : '';
+
+      const histItemsHtml = histArr.map((h, hIdx) => `
+        <div class="history-item">
+          <img src="${h.imgData}" data-hist-zoom="${hIdx}" alt="舊版 #${hIdx + 1}" />
+          <div class="history-meta">舊版 ${hIdx + 1} · ⏱ ${h.timestamp || ''}<br/>${h.reason || ''}</div>
+          <div class="history-btns">
+            <button class="btn" data-hist-restore="${hIdx}">設為主圖</button>
+            <button class="btn" data-hist-split="${hIdx}">拆成新卡</button>
+          </div>
+        </div>
+      `).join('');
+
+      const histPanelHtml = histArr.length > 0
+        ? `<div class="card-history-panel${isHistOpen ? ' open' : ''}">
+            <div class="history-title">被覆蓋的舊版本（PDF 匯出時會自動隱藏此列；最多保留最近 ${MAX_HISTORY_PER_CARD} 張）</div>
+            <div class="history-grid">${histItemsHtml}</div>
+          </div>`
+        : '';
+
+      const lockBtnHtml = incrementalMode.checked || card.manualLocked
+        ? `<button class="btn btn-sm" data-lock="${card.id}" title="鎖定後，後續新增筆畫將直接開新張，不覆蓋此圖">${card.locked ? '🔓 解鎖' : '🔒 鎖定'}</button>`
         : '';
 
       const imgHtml = card.imgData
@@ -1824,7 +1973,8 @@
             ${lockBadge}
           </div>
           <div class="card-actions">
-            <button class="btn btn-sm" data-lock="${card.id}" title="鎖定後，後續新增筆畫將直接開新張，不覆蓋此圖">${card.locked ? '🔓 解鎖' : '🔒 鎖定'}</button>
+            ${histBtn}
+            ${lockBtnHtml}
             <button class="btn btn-outline-danger btn-sm" data-del="${card.id}">刪除</button>
           </div>
         </div>
@@ -1837,6 +1987,7 @@
             <div class="print-blank-lines"></div>
           </div>
         </div>
+        ${histPanelHtml}
       `;
 
       const ta = el.querySelector('textarea');
@@ -1850,15 +2001,88 @@
         saveSession();
       };
 
-      el.querySelector('[data-lock]').onclick = (e) => {
-        e.stopPropagation();
-        card.locked = !card.locked;
-        renderCards();
-        saveSession();
-      };
+      const lockEl = el.querySelector('[data-lock]');
+      if (lockEl) {
+        lockEl.onclick = (e) => {
+          e.stopPropagation();
+          card.locked = !card.locked;
+          card.manualLocked = card.locked;
+          renderCards();
+          saveSession();
+        };
+      }
+
+      const histToggleEl = el.querySelector('[data-toggle-hist]');
+      if (histToggleEl) {
+        histToggleEl.onclick = (e) => {
+          e.stopPropagation();
+          if (openHistoryIds.has(card.id)) openHistoryIds.delete(card.id);
+          else openHistoryIds.add(card.id);
+          renderCards();
+        };
+      }
+
+      el.querySelectorAll('[data-hist-zoom]').forEach(imgEl => {
+        imgEl.onclick = (e) => {
+          e.stopPropagation();
+          const h = histArr[parseInt(imgEl.dataset.histZoom, 10)];
+          if (h && h.imgData) {
+            lightboxImg.src = h.imgData;
+            lightbox.classList.add('open');
+          }
+        };
+      });
+
+      el.querySelectorAll('[data-hist-restore]').forEach(btn => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const hIdx = parseInt(btn.dataset.histRestore, 10);
+          const picked = histArr[hIdx];
+          if (!picked) return;
+          const prevMain = {
+            timestamp: card.endTimestamp || card.timestamp,
+            reason: card.reason || '原主圖',
+            imgData: card.imgData
+          };
+          card.imgData = picked.imgData;
+          card.reason = `還原 (${picked.reason || '舊版'})`;
+          histArr[hIdx] = prevMain;
+          renderCards();
+          saveSession();
+          showToast('已還原舊版本為主圖');
+        };
+      });
+
+      el.querySelectorAll('[data-hist-split]').forEach(btn => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const hIdx = parseInt(btn.dataset.histSplit, 10);
+          const picked = histArr.splice(hIdx, 1)[0];
+          if (!picked) return;
+          const newId = 'card_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
+          const pos = cards.findIndex(c => c.id === card.id);
+          cards.splice(pos >= 0 ? pos : cards.length, 0, {
+            id: newId,
+            timestamp: picked.timestamp || card.timestamp,
+            endTimestamp: '',
+            updates: 0,
+            locked: true,
+            manualLocked: false,
+            reason: `拆出 (${picked.reason || '舊版'})`,
+            imgData: picked.imgData,
+            history: [],
+            notes: ''
+          });
+          if (histArr.length === 0) openHistoryIds.delete(card.id);
+          renderCards();
+          saveSession();
+          showToast('已將該舊版本拆成獨立卡片');
+        };
+      });
 
       el.querySelector('[data-del]').onclick = (e) => {
         e.stopPropagation();
+        openHistoryIds.delete(card.id);
         cards = cards.filter(c => c.id !== card.id);
         if (activeCardId === card.id) activeCardId = cards.length ? cards[cards.length - 1].id : null;
         if (cards.length === 0) resetReferenceFrames();
@@ -1884,6 +2108,7 @@
   document.getElementById('btnClearAll').onclick = () => {
     if (cards.length === 0) return;
     if (confirm('確定要清空所有板書與本機暫存紀錄嗎？')) {
+      openHistoryIds.clear();
       cards = [];
       activeCardId = null;
       resetReferenceFrames();
@@ -1904,6 +2129,7 @@
   }
   printLayoutSelect.onchange = applyPrintLayout;
   applyPrintLayout();
+  loadSettings();
 
   document.getElementById('btnPrintPdf').onclick = () => {
     if (cards.length === 0) {
